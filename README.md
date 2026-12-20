@@ -2,6 +2,9 @@
 
 <p align="start"><img src="front/web/sphynx.svg" width="96" alt="sFNX"></p>
 
+> **Fork:** this is pirosap's fork of [johnfink8/sfnx](https://github.com/johnfink8/sfnx) with local patches.
+> The patches and their measured environment are described in [Fork notes](#fork-notes) at the bottom.
+
 **Qwen4-35B-A3B at 497 tokens a second on a code edit, for $1,800 of used GPUs.**
 
 Three Tesla V100-32GB cards at ~$600 each, on PCIe Gen3 with no NVLink. Six conversations at once, each holding the
@@ -272,3 +275,44 @@ and the files they read: [docs/config.md](docs/config.md).
 | [docs/benchmarks.md](docs/benchmarks.md) | every speed measurement, with its method |
 | [docs/verification.md](docs/verification.md) | exactness against llama.cpp, the test inventory, the lab |
 | [docs/config.md](docs/config.md) | engine settings, config files, where this API differs from Strata's |
+
+## Fork notes
+
+This repository is a fork of [johnfink8/sfnx](https://github.com/johnfink8/sfnx) (MIT, Copyright (c) 2026 John Fink).
+The `main` branch tracks the official repository; the local patches live on `pirosap/local-patches`, the default
+branch. A private archive (pirosap/sfnx-qwen4-local-patches) keeps the full patch history; only the selected diffs
+below are committed here. The upstream LICENSE and NOTICE are unchanged.
+
+### What the patches change
+
+- **`src/model.cpp`: BF16 dense tensors to Q8_0 in memory at load.** Some materials store their dense and
+  shared-expert tensors as BF16 (the SC117 NoZhLeak Q8_K_XL). `q8_of_bf16` converts such a tensor once at load with
+  the tree's own quantizer (`quant_q8_0`, the same semantics as ggml's `quantize_row_q8_0`), so the resident bytes
+  equal what an offline conversion produces: half the weight bandwidth, a slight quantization error. It is applied at
+  `hc_up`, the fused and the split QKV+gate paths, `ssm_out`, attention q/k/v/output, the shared experts, and the MTP
+  draft's experts. The Nano functions of the new HEAD (`ec_*`) are kept.
+- **`front/`: monitor, per-card PCIe telemetry and a model/hardware header.** `front/telemetry.py` reports
+  `pcie_gen`, `pcie_gen_max` and `pcie_width` per GPU; `front/web/app.js` and `front/web/index.html` render the model
+  name and a hardware line in the header, and a per-card PCIe tile (upstream issue #112).
+
+### Measured environment
+
+Two V100-32GB cards (sm_70, `make FNX_NCARD=2`), Qwen4-35B-A3B SC117 UD-Q8_K_XL (NoZhLeak) with MTP 1207 drafts,
+served through `front/` on port 8097 at 1M context with YaRN x4 (`FNX_ROPE_SCALE=4`, `FNX_RING_F32=0`). One request,
+engine decode tok/s (mean of runs 2-3 of 3, temperature 0):
+
+| Workload | patched | stock |
+| --- | ---: | ---: |
+| short prompt | 344.15 | 237.70 |
+| 4K prompt | 337.40 | 225.35 |
+| 16K prompt | 330.65 | 222.15 |
+
+A later re-measure of the short decode gives 345.6 tok/s engine and 284.75 tok/s client end-to-end (same conditions).
+Sanity (37x89=3293), a tool call, an image input and a 1M needle all pass; prefill reads slightly below stock.
+Measurements: the integration report and the rev2 replacement report of 2026-12-19/20 (report-llm-sfnx-newhead-
+integration-2026-12-19, report-llm-fq-replace-newhead-2026-12-20-rev2).
+
+### Config
+
+`serve/sfnx-fq-qwen4-1m.sample.json` is a sample of the serve config with the API key redacted (`<redacted>`); the
+model paths name the original box's layout. The real config (mode 600, holding the key) is not in this repository.

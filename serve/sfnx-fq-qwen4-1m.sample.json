@@ -1,0 +1,56 @@
+{
+  "api_key": "<redacted>",
+  "args": [
+    "--native",
+    "/mnt/models/qwen4-35b-a3b-sc117-nozh-q8-mtp1207/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-JA-00001-of-00002.gguf",
+    "--mtp",
+    "nextn",
+    "--draft-vocab",
+    "data/draft_vocab_en.bin",
+    "--max-context",
+    "1048576",
+    "--spec",
+    "6",
+    "--lookup",
+    "15",
+    "--conversation-cache-mib",
+    "16384",
+    "--batch",
+    "2",
+    "--vision"
+  ],
+  "cwd": ".",
+  "env": {
+    "FNX_RING_F32": "0",
+    "FNX_ROPE_SCALE": "4"
+  },
+  "exe": "bin/sfnx",
+  "gpu": [
+    0,
+    1
+  ],
+  "host": "0.0.0.0",
+  "lib_dirs": [
+    "/usr/local/cuda/bin",
+    "/usr/local/cuda/lib64"
+  ],
+  "log": "serve/sfnx-fq-qwen4-1m.log",
+  "model_name": "qwen4-35b-a3b-sc117-nozh-q8",
+  "port": 8097,
+  "reasoning_close_retry": true,
+  "sampling": {
+    "presence_penalty": 1.0,
+    "temperature": 0.6,
+    "top_p": 0.95
+  },
+  "tokenizer": "data/tokenizer-35b",
+  "vision": {
+    "cpu_exe": "bin/sfnx-vision",
+    "cuda_device": 1,
+    "exe": "bin/sfnx-vision",
+    "gpu": true,
+    "max_tokens": 1024,
+    "mmproj": "/mnt/models/qwen4-35b-a3b-sc117-nozh-q8/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+    "model": "/mnt/models/qwen4-35b-a3b-sc117-nozh-q8-mtp1207/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-JA-00001-of-00002.gguf"
+  }
+}
