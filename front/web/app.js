@@ -179,6 +179,8 @@ function setPill(state, text) {
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   const last = (m.requests || [])[0];
+  const msM = $("ms-model"); if (msM && eng.model) msM.textContent = eng.model;
+  const msH = $("ms-hw"); if (msH && st.gpu_name) msH.textContent = [st.gpu_name, st.cpu_name, hw.ram_total ? `${gb(hw.ram_total, 0)} GB RAM` : null].filter(Boolean).join(" \u00b7 ");
   const b = batchView(live);
   const state = b.state || live.state;
   // the header pill
@@ -397,10 +399,22 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, lastR
             multi ? per((g) => `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`)
                   : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit` : "");
   spark("sp-power", h.gpu_power, hw.gpu_power_limit);
-  const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
-  setMetric("pcie", gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
-            hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s` +
-            (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""));
+  // the PCIe tile in the VRAM tile's form (issue #112): a combined headline over the cards, each card's link below
+  const pcieCards = (hw.gpus || []).filter((g) => g.pcie_gen != null || g.pcie_width != null);
+  const pcieLink = (g) => `Gen${g.pcie_gen_max || g.pcie_gen}${g.pcie_width == null ? "" : ` x${g.pcie_width}`}`;
+  const pcieTraffic = hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${fmt(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0)} MB/s`;
+  if (pcieCards.length > 1) {
+    const uniq = [...new Set(pcieCards.map(pcieLink))];
+    const idle = pcieCards.filter((g) => g.pcie_gen != null && g.pcie_gen_max && g.pcie_gen < g.pcie_gen_max);
+    setMetric("pcie", uniq.length === 1 ? uniq[0] : uniq.join(" + "), uniq.length === 1 ? `×${pcieCards.length}` : "",
+              pcieCards.map((g) => `GPU ${g.index} ${pcieLink(g)}`).join(" · ") +
+              (pcieTraffic ? ` · ${pcieTraffic}` : "") +
+              (idle.length ? ` · idle ${idle.map((g) => `Gen${g.pcie_gen}`).join("/")}` : ""));
+  } else {
+    const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
+    setMetric("pcie", gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
+              pcieTraffic + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : ""));
+  }
   spark("sp-pcie", h.gpu_pcie_rx_mb);
   setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
   spark("sp-cpu", h.cpu, 100);
