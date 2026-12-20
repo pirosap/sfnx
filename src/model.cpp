@@ -187,6 +187,21 @@ size_t ec_stride_dn(const LayerW& L) { return L.down_e_stride; }
 DW& ec_gu(LayerW& L) { return L.gu_e; }
 DW& ec_dn(LayerW& L) { return L.down_e; }
 #endif
+// BF16 -> Q8_0 in memory, once at load: the tree's own quantizer (quant_q8_0, the same semantics as ggml's
+// quantize_row_q8_0), so the bytes equal what converting the file offline would produce. Used for materials
+// whose shared experts are stored as BF16 (the SC117 NoZhLeak Q8_K_XL).
+Tensor q8_of_bf16(const Tensor& t, std::vector<uint8_t>& buf) {
+    if (t.type != T_BF16) throw std::runtime_error(t.name + ": q8_of_bf16 needs BF16");
+    if (t.ne[0] % 32) throw std::runtime_error(t.name + ": q8_of_bf16 needs a width that is a multiple of 32");
+    const std::vector<float> x = dequant(t);
+    buf.resize(x.size() / 32 * 34);
+    quant_q8_0(x.data(), (int64_t) x.size(), buf.data());
+    Tensor q = t;
+    q.type = T_Q8_0;
+    q.data = buf.data();
+    q.nbytes = buf.size();
+    return q;
+}
 
 struct Up {
     CardW& c;
@@ -1392,7 +1407,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                              ", not the " + std::to_string(D) + " by " + std::to_string(HC) + " the hc read takes");
                 w.hc_inj[h] = up.bf16(inj);
             }
-            w.hc_up[h] = up.hc_mat(L(l, (pre + "up.weight").c_str()), D, LR);
+            {
+                const Tensor& tup = L(l, (pre + "up.weight").c_str());
+                if (tup.type == T_Q8_0) w.hc_up[h] = up.q8split(tup);
+                else if (tup.type == T_BF16) w.hc_up[h] = up.q8split_bf16((const uint16_t*) tup.data, (size_t) tup.ne[0] * tup.nrows());
+                else throw std::runtime_error(tup.name + ": hc_up takes Q8_0 or BF16");
+            }
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
@@ -1404,15 +1424,24 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         if (!is_attn(l)) {
             constexpr int QKV_ROWS = 2 * NKH * HS + NVH * HS;
             if (st.has(l, blk + "attn_qkv_gate.weight")) {   // q | k | v rows, then the gate's
-                const Tensor& t = L(l, "attn_qkv_gate.weight");
-                if (t.ne[0] != N || t.ne[1] != QKV_ROWS + NVH * HS)
-                    throw std::runtime_error("fnx: " + t.name + " is " + std::to_string(t.ne[0]) + " by " + std::to_string(t.ne[1]) +
+                const Tensor& t0 = L(l, "attn_qkv_gate.weight");
+                if (t0.ne[0] != N || t0.ne[1] != QKV_ROWS + NVH * HS)
+                    throw std::runtime_error("fnx: " + t0.name + " is " + std::to_string(t0.ne[0]) + " by " + std::to_string(t0.ne[1]) +
                                              ", not " + std::to_string(N) + " by " + std::to_string(QKV_ROWS + NVH * HS));
+                std::vector<uint8_t> q8t;
+                Tensor t = t0;
+                if (t0.type == T_BF16) t = q8_of_bf16(t0, q8t);   // the fused projection reads the split Q8_0
                 std::vector<int> zr;
                 for (int r : zrows) zr.push_back(QKV_ROWS + r);
                 w.qkvz = up.drows2(t, conv_rows, t, zr, N);
             } else {
-                w.qkvz = up.drows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows, N);
+                const Tensor& tq0 = L(l, "attn_qkv.weight");
+                const Tensor& tz0 = L(l, "attn_gate.weight");
+                std::vector<uint8_t> q8q, q8z;
+                Tensor tq = tq0, tz = tz0;
+                if (tq0.type == T_BF16) tq = q8_of_bf16(tq0, q8q);
+                if (tz0.type == T_BF16) tz = q8_of_bf16(tz0, q8z);
+                w.qkvz = up.drows2(tq, conv_rows, tz, zrows, N);
             }
             if (st.has(l, blk + "ssm_beta_alpha.weight")) {   // beta rows, then alpha's
                 const Tensor& t = L(l, "ssm_beta_alpha.weight");
@@ -1424,7 +1453,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             } else {
                 w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
             }
-            w.ssm_out = up.dcols(L(l, "ssm_out.weight"), NVH * HS, N, vblocks);
+            {
+                const Tensor& ts0 = L(l, "ssm_out.weight");
+                std::vector<uint8_t> q8s;
+                Tensor ts = ts0;
+                if (ts0.type == T_BF16) ts = q8_of_bf16(ts0, q8s);   // cols() needs 32-value blocks
+                w.ssm_out = up.dcols(ts, NVH * HS, N, vblocks);
+            }
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -1435,10 +1470,22 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.drows(L(l, "attn_q.weight"), N, qrows_all);
-            w.wk = up.drows(L(l, "attn_k.weight"), N, kvrows_all);
-            w.wv = up.drows(L(l, "attn_v.weight"), N, kvrows_all);
-            w.wo = up.dcols(L(l, "attn_output.weight"), NQH * HD, N, woblocks);
+            {
+                const Tensor& tq0 = L(l, "attn_q.weight");
+                const Tensor& tk0 = L(l, "attn_k.weight");
+                const Tensor& tv0 = L(l, "attn_v.weight");
+                const Tensor& to0 = L(l, "attn_output.weight");
+                std::vector<uint8_t> q8q, q8k, q8v, q8o;
+                Tensor tq = tq0, tk = tk0, tv = tv0, to = to0;
+                if (tq0.type == T_BF16) tq = q8_of_bf16(tq0, q8q);
+                if (tk0.type == T_BF16) tk = q8_of_bf16(tk0, q8k);
+                if (tv0.type == T_BF16) tv = q8_of_bf16(tv0, q8v);
+                if (to0.type == T_BF16) to = q8_of_bf16(to0, q8o);   // wo is sliced by columns: it needs 32-value blocks
+                w.wq = up.drows(tq, N, qrows_all);
+                w.wk = up.drows(tk, N, kvrows_all);
+                w.wv = up.drows(tv, N, kvrows_all);
+                w.wo = up.dcols(to, NQH * HD, N, woblocks);
+            }
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -1463,8 +1510,18 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
-        w.sh_gu = up.drows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1), N);
-        w.sh_down = up.dcols(L(l, "ffn_down_shexp.weight"), FF_SH, N, range(c.ff0 / 32, c.ff1 / 32));
+        {
+            const Tensor& tsg = L(l, "ffn_gate_shexp.weight");
+            const Tensor& tsu = L(l, "ffn_up_shexp.weight");
+            const Tensor& tsd = L(l, "ffn_down_shexp.weight");
+            std::vector<uint8_t> q8g, q8u, q8d;
+            Tensor sg = tsg, su = tsu, sd = tsd;
+            if (tsg.type == T_BF16) sg = q8_of_bf16(tsg, q8g);
+            if (tsu.type == T_BF16) su = q8_of_bf16(tsu, q8u);
+            if (tsd.type == T_BF16) sd = q8_of_bf16(tsd, q8d);
+            w.sh_gu = up.drows2(sg, range(c.ff0, c.ff1), su, range(c.ff0, c.ff1), N);
+            w.sh_down = up.dcols(sd, FF_SH, N, range(c.ff0 / 32, c.ff1 / 32));
+        }
         for (const DW* d : {&w.sh_gu, &w.sh_down})
             if (!d->s.q && d->type != T_F16) throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s shared expert is not Q8_0, F16 or BF16");
         if (l == PLE_LAYER) {
@@ -1849,8 +1906,15 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     w.idx_qk = up.dense(up.rows(iqk, range(0, (QSA_HEADS + 1) * QSA_KEY)));
     w.idx_qn = up.f32(f["self_attn.indexer.q_layernorm.weight"], QSA_KEY);
     w.idx_kn = up.f32(f["self_attn.indexer.k_layernorm.weight"], QSA_KEY);
-    w.gu_e = up.expert_rows2(f.gate, f.up, c.ff0, c.ff1, w.gu_e_stride);
-    w.down_e = up.expert_cols(f.down, c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+    {
+        std::vector<uint8_t> q8g, q8u, q8d;
+        Tensor g = f.gate, u = f.up, d = f.down;
+        if (g.type == T_BF16) g = q8_of_bf16(g, q8g);   // the draft's experts ride the same moe kernels
+        if (u.type == T_BF16) u = q8_of_bf16(u, q8u);
+        if (d.type == T_BF16) d = q8_of_bf16(d, q8d);
+        w.gu_e = up.expert_rows2(g, u, c.ff0, c.ff1, w.gu_e_stride);
+        w.down_e = up.expert_cols(d, c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+    }
     w.sh_gu = up.dense(up.rows2(f["mlp.shared_expert.gate_proj.weight"], range(c.ff0, c.ff1), f["mlp.shared_expert.up_proj.weight"],
                                 range(c.ff0, c.ff1)));
     w.sh_down = up.dense(up.cols(f["mlp.shared_expert.down_proj.weight"], range(c.ff0 / 32, c.ff1 / 32)));
